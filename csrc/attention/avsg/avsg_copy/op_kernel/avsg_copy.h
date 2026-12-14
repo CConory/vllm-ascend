@@ -180,8 +180,8 @@ private:
 
     __aicore__ inline void CopyFromFullKv(int32_t src, int32_t dst)
     {
-        const int64_t blockIdx = static_cast<int64_t>(src) >> tiling_->fullKvBlockSizeLog2;
-        const int64_t blockOffset = static_cast<int64_t>(src) & (tiling_->fullKvBlockSize - 1);
+        const int64_t blockIdx = src / tiling_->fullKvBlockSize;
+        const int64_t blockOffset = src - blockIdx * tiling_->fullKvBlockSize;
         const int64_t fullKvCacheAddr = blockIdx * tiling_->fullKvCacheStride0 +
             blockOffset * tiling_->fullKvCacheStride1;
         const int64_t fullKRopeAddr = blockIdx * tiling_->fullKRopeStride0 +

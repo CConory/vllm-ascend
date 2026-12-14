@@ -27,6 +27,7 @@ constexpr size_t CONST3 = 3;
 constexpr size_t CONST4 = 4;
 
 constexpr int32_t MAX_TOPK_NUM = 2048;
+constexpr int64_t MAX_TOKEN_COUNT = 0x00FFFFFF;
 constexpr int32_t TOPK_SPLIT_NUM = 32;
 
 template <typename T>
@@ -79,14 +80,15 @@ ge::graphStatus AvsgMatchTiling::GetInputAttrs()
     OPS_ERR_IF(kvBlockSizePtr == nullptr || *kvBlockSizePtr <= 0,
         OPS_LOG_E(context_->GetNodeName(), "kv_block_size must be positive."), return ge::GRAPH_FAILED);
     kvBlockSize_ = *kvBlockSizePtr;
-    OPS_ERR_IF((kvBlockSize_ & (kvBlockSize_ - 1)) != 0 || kvBlockSize_ % selTopKBlockSize_ != 0,
-        OPS_LOG_E(context_->GetNodeName(), "kv_block_size must be a power of two and a multiple of selection_topk_block_size."),
+    OPS_ERR_IF(kvBlockSize_ > MAX_TOKEN_COUNT,
+        OPS_LOG_E(context_->GetNodeName(), "full KV capacity exceeds the packed 24-bit token range."),
+        return ge::GRAPH_FAILED);
+    OPS_ERR_IF(kvBlockSize_ % selTopKBlockSize_ != 0,
+        OPS_LOG_E(context_->GetNodeName(), "unsupported KV page and selection block size combination."),
         return ge::GRAPH_FAILED);
     tilingData_.set_selTopKBlockSize(selTopKBlockSize_);
-    tilingData_.set_fullKvBlockSize(kvBlockSize_);
-    tilingData_.set_fullKvBlockSizeLog2(static_cast<int32_t>(__builtin_ctzll(static_cast<uint64_t>(kvBlockSize_))));
-    tilingData_.set_selKvBlockSize(kvBlockSize_);
-    tilingData_.set_selKvBlockSizeLog2(__builtin_ctzll(static_cast<uint64_t>(kvBlockSize_)));
+    tilingData_.set_kvBlockSize(static_cast<int32_t>(kvBlockSize_));
+    tilingData_.set_kvBlockSizeReciprocal(1.0F / static_cast<float>(kvBlockSize_));
     return ge::GRAPH_SUCCESS;
 }
 
@@ -102,6 +104,7 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_table dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
     tilingData_.set_selMaxBlockNum(selKvBlkTInShape.GetDim(1));
+    tilingData_.set_selLastPageIndex(static_cast<int32_t>(selKvBlkTInShape.GetDim(1) - 1));
     selKvBlockTableRow_ = selKvBlkTInShape.GetDim(0);
 
     // selection_kv_block_status: [batchsize, statesize * 2], two int32 words per entry.
@@ -113,14 +116,14 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
     OPS_ERR_IF((dimsN != CONST2),
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
-    stateSize_ = selKvBlkStShape.GetDim(CONST1) / CONST2;
-    // Hash slot extraction and probing use statesize - 1 as a bit mask.
-    OPS_ERR_IF(stateSize_ <= 0 || (stateSize_ & (stateSize_ - 1)) != 0,
-        OPS_LOG_E(context_->GetNodeName(), "statesize:%ld must be a power of two.", stateSize_),
+    const int64_t stateWidth = selKvBlkStShape.GetDim(CONST1);
+    stateSize_ = stateWidth / 2;
+    OPS_ERR_IF(stateWidth <= 0 || stateWidth % 2 != 0 || (stateSize_ & (stateSize_ - 1)) != 0,
+        OPS_LOG_E(context_->GetNodeName(), "status must contain two int32 words per power-of-two hash slot count."),
         return ge::GRAPH_FAILED);
-    OPS_ERR_IF((stateSize_ != tilingData_.get_selKvBlockSize() * selKvBlkTInShape.GetDim(1)),
-        OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status last dim:%ld should be %ld.",
-            stateSize_, tilingData_.get_selKvBlockSize() * selKvBlkTInShape.GetDim(1)),
+    OPS_ERR_IF(selKvBlkTInShape.GetDim(1) != 1 + (stateSize_ - 1) / kvBlockSize_ ||
+        (selTopKBlockSize_ > 1 && stateSize_ % kvBlockSize_ != 0),
+        OPS_LOG_E(context_->GetNodeName(), "selection page table and status slot count are incompatible."),
         return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
@@ -180,13 +183,8 @@ ge::graphStatus AvsgMatchTiling::CheckSelInfo()
     OPS_ERR_IF((selKvBlockTableRow_ < batchSize_),
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_table dim0:%ld need >= BatchSize:%ld.",
             selKvBlockTableRow_, batchSize_), return ge::GRAPH_FAILED);
-    // s_maxblocknum >= ceil(topk * selection_topk_block_size / kv_block_size)
-    int64_t minBlockNum = (topk_ * selTopKBlockSize_ + tilingData_.get_selKvBlockSize() - 1) /
-        tilingData_.get_selKvBlockSize();
-    OPS_ERR_IF((tilingData_.get_selMaxBlockNum() < minBlockNum),
-        OPS_LOG_E(context_->GetNodeName(),
-            "s_maxblocknum:%ld is too small, topk_:%ld selTopKBlockSize_:%ld s_block_size:%ld",
-            tilingData_.get_selMaxBlockNum(), topk_, selTopKBlockSize_, tilingData_.get_selKvBlockSize()),
+    OPS_ERR_IF(topk_ > stateSize_ / selTopKBlockSize_,
+        OPS_LOG_E(context_->GetNodeName(), "TopK selection exceeds the logical pool capacity."),
         return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
@@ -207,11 +205,11 @@ ge::graphStatus AvsgMatchTiling::GetFullKvBlkTable()
             fulKvBlkTInShape.GetDim(0), batchSize_), return ge::GRAPH_FAILED);
     // The packed cache word reserves tokenId 0xFFFFFF for the invalid sentinel.
     // Validate the addressable token range on host, before any device packing.
-    constexpr int64_t MAX_TOKEN_COUNT = 0x00FFFFFF;
     OPS_ERR_IF(fulKvBlkTInShape.GetDim(1) > MAX_TOKEN_COUNT / kvBlockSize_,
         OPS_LOG_E(context_->GetNodeName(), "full KV capacity exceeds the packed 24-bit token range."),
         return ge::GRAPH_FAILED);
     tilingData_.set_fullMaxBlockNum(fulKvBlkTInShape.GetDim(1));
+    tilingData_.set_fullLastPageIndex(static_cast<int32_t>(fulKvBlkTInShape.GetDim(1) - 1));
     tilingData_.set_batchsize(batchSize_);
     tilingData_.set_t(t_);
     tilingData_.set_headnum(headnum_);

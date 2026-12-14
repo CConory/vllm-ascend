@@ -63,15 +63,25 @@ All tensor inputs and outputs are `int32`. The first three inputs are mutable.
 | Input | Shape and meaning |
 | --- | --- |
 | `selection_kv_block_table` | `[B, S]` selection block IDs for each request |
-| `selection_kv_block_status` | `[B, 2 * capacity]` persistent state, where `capacity = S * kv_block_size` is a power of two |
+| `selection_kv_block_status` | `[B, 2 * capacity]` persistent state with a power-of-two logical capacity per request |
 | `selection_topk_indices` | `[T, 1, K]` or `[B, Q, 1, K]` logical indices rewritten as selection slots. Padding stays `-1` |
 | `full_kv_block_table` | `[B, F]` full-cache block IDs |
 | `full_kv_actual_seq` | `[B]` per-request KV lengths |
 | `full_q_actual_seq` | `[B]` cumulative query lengths, for example `[1, 3]` for two requests with one and two queries |
 
 Keyword-only arguments default to `selection_topk_block_size=64` and `kv_block_size=128`.
-The KV block size must be a power of two and a multiple of the selection block size.
+Use a positive `kv_block_size` divisible by `selection_topk_block_size`.
 For `K > 32`, set `selection_topk_block_size=1`. The maximum K is 2048.
+
+Set `S = ceil(capacity / kv_block_size)`. For example, 8,192 logical slots
+need 11 pages of 768 tokens or 6 pages of 1,536 tokens. Both use 16,384
+status words per request. The unused tail of the last page stays outside
+the logical pool. Grouped selections require full pages and
+`K * selection_topk_block_size <= capacity`.
+
+The packed token ID reserves `0xFFFFFF` for padding. Keep
+`F * kv_block_size <= 0xFFFFFF` and ensure that page tables and scratch
+space fit in the device's unified buffer.
 
 Match returns the per-request reuse counts, the copy mapping and the number of valid
 mapping entries per query and head. For indices shaped `[..., K]`, the mapping has

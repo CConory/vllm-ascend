@@ -78,8 +78,9 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
         OPS_LOG_E(context_->GetNodeName(), "selection/full kv block sizes must be equal."),
         return ge::GRAPH_FAILED);
     const int64_t blockSize = fullKvCacheShape.GetDim(1);
-    OPS_ERR_IF(blockSize <= 0 || (blockSize & (blockSize - 1)) != 0,
-        OPS_LOG_E(context_->GetNodeName(), "KV block size must be a power of two."), return ge::GRAPH_FAILED);
+    OPS_ERR_IF(blockSize <= 0,
+        OPS_LOG_E(context_->GetNodeName(), "KV block size must be positive."),
+        return ge::GRAPH_FAILED);
     OPS_ERR_IF(selKvCacheShape.GetDim(2) != fullKvCacheShape.GetDim(2) ||
         selKvCacheShape.GetDim(2) > MAX_KV_CACHE_DIM,
         OPS_LOG_E(context_->GetNodeName(), "selection/full KV dimensions are incompatible."),
@@ -166,7 +167,6 @@ ge::graphStatus AvsgCopyTiling::GetShapeAndDtypeInfo()
     tilingData_.set_batchsize(fullQShape.GetDim(0));
     tilingData_.set_headnum(countShape.GetDim(countRank - 1));
     tilingData_.set_fullKvBlockSize(blockSize);
-    tilingData_.set_fullKvBlockSizeLog2(static_cast<int32_t>(__builtin_ctzll(static_cast<uint64_t>(blockSize))));
     tilingData_.set_kRopeDim(ropeDim);
     tilingData_.set_kvCacheDim(fullKvCacheShape.GetDim(2));
     tilingData_.set_fullKvCacheStride0(kvStride0);

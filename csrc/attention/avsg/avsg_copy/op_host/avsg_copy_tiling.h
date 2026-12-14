@@ -23,7 +23,6 @@ TILING_DATA_FIELD_DEF(int64_t, mappingEntriesPerBsh);
 TILING_DATA_FIELD_DEF(int64_t, batchsize);
 TILING_DATA_FIELD_DEF(int64_t, headnum);
 TILING_DATA_FIELD_DEF(int64_t, fullKvBlockSize);
-TILING_DATA_FIELD_DEF(int32_t, fullKvBlockSizeLog2);
 TILING_DATA_FIELD_DEF(int64_t, kRopeDim);
 TILING_DATA_FIELD_DEF(int64_t, kvCacheDim);
 TILING_DATA_FIELD_DEF(int64_t, kRopeUbSize);

@@ -112,8 +112,12 @@ def test_avsg_meta(shape):
 @pytest.mark.parametrize(
     "dtype,block_size,max_seq_len,mode,offload",
     [
+        (torch.float16, 47, 8192, "eager", False),
+        (torch.bfloat16, 48, 8192, "eager", False),
         (torch.float16, 128, 8192, "eager", False),
         (torch.float16, 256, 8192, "eager", True),
+        (torch.float16, 768, 8192, "eager", True),
+        (torch.bfloat16, 1536, 8192, "functional", False),
         (torch.float16, 128, 16384, "eager", True),
         (torch.bfloat16, 128, 8192, "functionalize", False),
         (torch.bfloat16, 128, 8192, "functional", True),
@@ -130,8 +134,8 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
     all_indices, kv_lengths, cumulative_q = random_step_indices(rng, initial_lengths, q_lengths)
     # The second step must reuse the first request's cached tokens.
     all_indices[1, 0] = all_indices[0, 0]
-    full_blocks = batch * max_seq_len // block_size
-    selected_blocks = batch * STATE_SIZE // block_size
+    full_blocks = batch * ((max_seq_len + block_size - 1) // block_size)
+    selected_blocks = batch * ((STATE_SIZE + block_size - 1) // block_size)
     full_table = rng.permutation(full_blocks).astype(np.int32).reshape(batch, -1)
     full_table_npu = to_npu(full_table)
     table = to_npu(rng.permutation(selected_blocks).astype(np.int32).reshape(batch, -1))
@@ -193,3 +197,10 @@ def test_avsg_multistep(dtype, block_size, max_seq_len, mode, offload):
             actual = gather_paged_kv(selected.cpu().float().numpy(), physical_table, slots, q_lengths, valid)
             expected = gather_paged_kv(full, full_table, original, q_lengths, valid)
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} mismatch at step {step}")
+
+    # The final physical page may have rows outside the logical hash table.
+    tail = STATE_SIZE % block_size
+    if tail:
+        for selected in (cache, rope):
+            padding = selected.cpu().float().numpy()[physical_table[:, -1], tail:]
+            np.testing.assert_array_equal(padding, 0)

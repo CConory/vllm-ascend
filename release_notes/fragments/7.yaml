@@ -1,0 +1,7 @@
+pr: 7
+entries:
+  - category: feature
+    text: >-
+      AVSG Match and Copy now support KV page sizes such as 768 and 1,536
+      tokens. Set `selection_topk_block_size=1` for non-power-of-two pages
+      and keep the logical selection capacity a power of two.

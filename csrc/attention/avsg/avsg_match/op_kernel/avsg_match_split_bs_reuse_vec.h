@@ -814,21 +814,36 @@ private:
         LocalTensor<int32_t>& localBlkTable,
         LocalTensor<int32_t>& blockTableIdx,
         LocalTensor<int32_t>& blockNumIdx,
-        TempBufferCursor cursor,
-        int32_t blockSize,
-        int32_t blockSizeLog2,
-        int32_t maxBlockNum,
+        int32_t lastPageIndex,
         uint64_t count)
     {
         AscendC::Muls(idxLocal, idxLocal, static_cast<int32_t>(tiling_->selTopKBlockSize), count);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::ShiftRight(blockTableIdx, idxLocal, blockSizeLog2, count);
+        // For valid 24-bit tokens the rounded estimate is either floor(x/B)
+        // or its successor. A negative integer residual selects the predecessor.
+        auto scaled = blockNumIdx.template ReinterpretCast<float>();
+        AscendC::Cast(scaled, idxLocal, AscendC::RoundMode::CAST_RINT, count);
         AscendC::PipeBarrier<PIPE_V>();
-        BitwiseModPowerOfTwo(idxLocal, blockSize, cursor.Fork(), count);
+        AscendC::Muls(scaled, scaled, tiling_->kvBlockSizeReciprocal, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(blockTableIdx, scaled, AscendC::RoundMode::CAST_RINT, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(blockNumIdx, blockTableIdx, tiling_->kvBlockSize, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(idxLocal, idxLocal, blockNumIdx, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::ShiftRight(blockNumIdx, idxLocal, 31, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(blockTableIdx, blockTableIdx, blockNumIdx, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(blockNumIdx, blockNumIdx, tiling_->kvBlockSize, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(idxLocal, idxLocal, blockNumIdx, count);
+        AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Maxs(blockTableIdx, blockTableIdx, 0, count);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mins(blockTableIdx, blockTableIdx, maxBlockNum - 1, count);
+        AscendC::Mins(blockTableIdx, blockTableIdx, lastPageIndex, count);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Muls(blockTableIdx, blockTableIdx, static_cast<int32_t>(sizeof(int32_t)), count);
         AscendC::PipeBarrier<PIPE_V>();
@@ -838,7 +853,7 @@ private:
                         static_cast<uint32_t>(0), count);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Muls(blockNumIdx, blockNumIdx, blockSize, count);
+        AscendC::Muls(blockNumIdx, blockNumIdx, tiling_->kvBlockSize, count);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Add(idxLocal, idxLocal, blockNumIdx, count);
         AscendC::PipeBarrier<PIPE_V>();
@@ -856,21 +871,14 @@ private:
         LocalTensor<int32_t> blockTableIdx = cursor.Alloc<int32_t>(totalNum);
         LocalTensor<int32_t> blockNumIdx = cursor.Alloc<int32_t>(totalNum);
 
-        BlockTableLookupVec(missTopkId, localFullBlkTable, blockTableIdx, blockNumIdx, cursor,
-            static_cast<int32_t>(tiling_->fullKvBlockSize),
-            static_cast<int32_t>(tiling_->fullKvBlockSizeLog2),
-            static_cast<int32_t>(tiling_->fullMaxBlockNum),
-            mismatchNum);
+        BlockTableLookupVec(missTopkId, localFullBlkTable, blockTableIdx, blockNumIdx,
+            tiling_->fullLastPageIndex, mismatchNum);
 
-        BlockTableLookupVec(emptyIdxLocal, localSelBlkTable, blockTableIdx, blockNumIdx, cursor,
-            static_cast<int32_t>(tiling_->selKvBlockSize),
-            static_cast<int32_t>(tiling_->selKvBlockSizeLog2),
-            static_cast<int32_t>(tiling_->selMaxBlockNum),
-            mismatchNum);
+        BlockTableLookupVec(emptyIdxLocal, localSelBlkTable, blockTableIdx, blockNumIdx,
+            tiling_->selLastPageIndex, mismatchNum);
     }
 
     __aicore__ inline void ProcessMisMatchTopkId(LocalTensor<uint8_t>& mismatchMask, LocalTensor<int32_t>& selTopKIdLocal, LocalTensor<int32_t>& statusLocal, LocalTensor<int32_t>& emptyIdxLocal, LocalTensor<int32_t>& localFullBlkTable, LocalTensor<int32_t>& localSelBlkTable, TempBufferCursor cursor, int64_t bshIdx, uint64_t mismatchNum, int64_t totalNum){
-
         LocalTensor<int32_t> missTopkId = cursor.Alloc<int32_t>(totalNum);
         LocalTensor<int32_t> missTopkIdx = cursor.Current();
         PipeBarrier<PIPE_ALL>();
@@ -1097,7 +1105,7 @@ private:
     int32_t tmpbuffUb_ = 0;
     int32_t offsetOutputUb_ = 0;
     int32_t chunkSize_ = tiling_->topk;
-    int32_t poolSize_ = tiling_->selMaxBlockNum * tiling_->selKvBlockSize;
+    int32_t poolSize_ = tiling_->statesize;
 
     constexpr static int64_t HASH_ENTRY_FIELDS = 2;
     constexpr static int64_t MAX_PROBE_RETRIES = 3;
