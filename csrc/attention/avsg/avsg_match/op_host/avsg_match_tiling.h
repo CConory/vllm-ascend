@@ -41,6 +41,7 @@ TILING_DATA_FIELD_DEF(int64_t, headnum);
 TILING_DATA_FIELD_DEF(int64_t, topk);
 TILING_DATA_FIELD_DEF(int64_t, statesize);
 TILING_DATA_FIELD_DEF(int64_t, ubSize);
+TILING_DATA_FIELD_DEF(int64_t, residentCols);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(AvsgMatch, AvsgMatchTilingData)
@@ -71,6 +72,8 @@ private:
     ge::graphStatus CheckSelInfo();
     ge::graphStatus GetFullKvBlkTable();
     ge::graphStatus GetSeqLenIn();
+    ge::graphStatus GetResidentInfo();
+    int64_t ResidentScratchBytes();
     ge::graphStatus GetInputDtypeInfo();
 
 private:
