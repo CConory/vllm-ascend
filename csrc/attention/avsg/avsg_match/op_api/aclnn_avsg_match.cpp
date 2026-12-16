@@ -55,6 +55,7 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq,
     aclTensor* outStageTwoCopyMapping,
     aclTensor* outStageTwoCopyCount,
@@ -74,6 +75,15 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     OP_CHECK(selectionTopkBlockSize > 0 && kvBlockSize > 0,
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "block sizes must be positive."), return ACLNN_ERR_PARAM_INVALID);
 
+    if (residentTable) {
+        OP_CHECK(IsContiguous(selectionKvBlockTable) && IsContiguous(fullKvBlockTable) && IsContiguous(residentTable),
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires contiguous page tables."),
+            return ACLNN_ERR_PARAM_INVALID);
+        OP_CHECK(IsContiguous(selectionKvBlockStatus) && IsContiguous(selectionTopkIndices) &&
+            IsContiguous(fullKvActualSeq) && IsContiguous(fullQActualSeq),
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Resident Match requires dense indices, state and lengths."),
+            return ACLNN_ERR_PARAM_INVALID);
+    }
     UniqueExecutor uniqueExecutor = CREATE_EXECUTOR();
     aclOpExecutor* executorInst = uniqueExecutor.get();
     CHECK_RET(executorInst != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
@@ -82,7 +92,7 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     auto results = l0op::AvsgMatch(
         selectionKvBlockTable, selectionKvBlockStatus,
         selectionTopkIndices, fullKvBlockTable, fullKvActualSeq, fullQActualSeq,
-        selectionTopkBlockSize, kvBlockSize, executorInst);
+        selectionTopkBlockSize, kvBlockSize, residentTable, executorInst);
     CHECK_RET(results.outSelectionKvActualSeq != nullptr && results.stageTwoCopyMapping != nullptr &&
         results.stageTwoCopyCount != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
