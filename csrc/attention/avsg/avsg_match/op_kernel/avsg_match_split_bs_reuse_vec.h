@@ -564,7 +564,28 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 #else
         SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
-        for (uint32_t i = 0; i < validNum; ++i) {
+        // Batch scalar loads and keep stores in input order for repeated indices.
+        uint32_t i = 0;
+        if constexpr (sizeof(T) == sizeof(int32_t)) {
+            constexpr uint32_t batch = 8;
+            auto target = dstLocal.template ReinterpretCast<uint32_t>();
+            auto offsets = indicesLocal.template ReinterpretCast<uint64_t>();
+            auto values = value.template ReinterpretCast<uint64_t>();
+            for (; i + batch <= validNum; i += batch) {
+                uint64_t index[batch / 2], data[batch / 2];
+                #pragma unroll
+                for (uint32_t j = 0; j < batch / 2; ++j) {
+                    index[j] = offsets.GetValue(i / 2 + j);
+                    data[j] = values.GetValue(i / 2 + j);
+                }
+                #pragma unroll
+                for (uint32_t j = 0; j < batch / 2; ++j) {
+                    target.SetValue(static_cast<uint32_t>(index[j]), static_cast<uint32_t>(data[j]));
+                    target.SetValue(static_cast<uint32_t>(index[j] >> 32), static_cast<uint32_t>(data[j] >> 32));
+                }
+            }
+        }
+        for (; i < validNum; ++i) {
             dstLocal.SetValue(indicesLocal.GetValue(i), value.GetValue(i));
         }
         SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
