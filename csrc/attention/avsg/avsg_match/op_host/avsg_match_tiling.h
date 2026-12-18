@@ -41,6 +41,8 @@ TILING_DATA_FIELD_DEF(int64_t, headnum);
 TILING_DATA_FIELD_DEF(int64_t, topk);
 TILING_DATA_FIELD_DEF(int64_t, statesize);
 TILING_DATA_FIELD_DEF(int64_t, ubSize);
+TILING_DATA_FIELD_DEF(int64_t, seqSplitCoreNum);
+TILING_DATA_FIELD_DEF(int64_t, seqSplitBitmapStride);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(AvsgMatch, AvsgMatchTilingData)

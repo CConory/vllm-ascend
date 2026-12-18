@@ -32,6 +32,6 @@ extern "C" __global__ __aicore__ void avsg_match(
     AvsgMatchSplitBsReuseVec op(&pipe, &tilingData);
     op.Init(selection_kv_block_table, selection_kv_block_status, selection_topk_indices,
         full_kv_block_table, full_kv_actual_seq, full_q_actual_seq, selection_kv_actual_seq,
-        stage_two_copy_mapping, stage_two_copy_count);
+        stage_two_copy_mapping, stage_two_copy_count, AscendC::GetUserWorkspace(workspace));
     op.Process();
 }
