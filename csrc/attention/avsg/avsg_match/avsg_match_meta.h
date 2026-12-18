@@ -10,6 +10,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <optional>
 
 namespace vllm_ascend::avsg {
 
@@ -31,13 +32,14 @@ inline MatchOutputs allocate_match_outputs(const at::Tensor& indices, const at::
 }
 
 inline MatchOutputs match_meta(const at::Tensor&, const at::Tensor&, const at::Tensor& indices,
-    const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t)
+    const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t, const std::optional<at::Tensor>&)
 {
     return allocate_match_outputs(indices, kv_seq);
 }
 
 inline FunctionalMatchOutputs match_functional_meta(const at::Tensor& table, const at::Tensor& status,
-    const at::Tensor& indices, const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t)
+    const at::Tensor& indices, const at::Tensor&, const at::Tensor& kv_seq, const at::Tensor&, int64_t, int64_t,
+    const std::optional<at::Tensor>&)
 {
     return std::tuple_cat(allocate_match_outputs(indices, kv_seq),
         std::make_tuple(at::empty_like(table), at::empty_like(status), at::empty_like(indices)));
