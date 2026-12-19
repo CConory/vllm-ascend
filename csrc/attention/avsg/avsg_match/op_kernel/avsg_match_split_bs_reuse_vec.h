@@ -358,8 +358,8 @@ private:
         const int64_t tables = (CeilAlign<int64_t>(tiling_->fullMaxBlockNum, UB_BLOCK_ALIGN_BYTES) +
                                 CeilAlign<int64_t>(tiling_->selMaxBlockNum, UB_BLOCK_ALIGN_BYTES)) * sizeof(int32_t);
         const int64_t scratch = totalUb - fixed;
-        // 完整分区最多 3072 项，每项预留原值、补齐值、键和两份 (key, id)。
-        constexpr int64_t sortBytes = MAX_GLOBAL_QUERIES * PARTITION_SIZE * 7 * sizeof(int32_t);
+        // 按当前核的最大 query 数估算分区排序空间，每项预留原值、补齐值、键和两份 (key, id)。
+        const int64_t sortBytes = queries * PARTITION_SIZE * 7 * sizeof(int32_t);
         constexpr int64_t mappingBytes = MAPPING_TILE * (8 * sizeof(int32_t)) + 2 * MAPPING_TILE / 8;
         const int64_t indexBytes = slots * sizeof(int16_t);
         const int64_t directScratch = scratch - indexBytes;
@@ -1796,7 +1796,7 @@ private:
     TPipe* pipe_;
     const AvsgMatchTilingData* tiling_;
 
-    static constexpr int32_t MAX_GLOBAL_QUERIES = 6;
+    static constexpr int32_t MAX_GLOBAL_QUERIES = 8;
     static constexpr int32_t MAX_GLOBAL_TOPK = 2048;
     static constexpr int32_t MAX_GLOBAL_SLOTS = 8192;
     static constexpr int32_t STATUS_REGION_BYTES = MAX_GLOBAL_SLOTS * 2 * sizeof(int32_t);
