@@ -10,6 +10,8 @@
  * \brief
  */
 
+#include <algorithm>
+
 #include "avsg_match_tiling.h"
 
 namespace optiling {
@@ -287,7 +289,26 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     const int64_t seqUb = CeilAlign(bsCoreFactor * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
     OPS_ERR_IF(topkUb + statusUb + seqUb >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
-    context_->SetBlockDim(bsCoreNum);
+
+    // Query-parallel refresh wave: each batch core gets a group of idle
+    // cores. The staging strip is a 32-byte header plus one lane bitmap
+    // (statesize * HASH_ENTRY_FIELDS lanes) per core; degrade to the
+    // serial refresh when no idle core exists or the strip cannot fit.
+    int64_t seqSplitCoreNum = 1;
+    const int64_t bitmapLanes = stateSize_ * 2;
+    const int64_t bitmapBytes = (bitmapLanes + 31) / 32 * static_cast<int64_t>(sizeof(int32_t));
+    const int64_t bitmapStride = CeilAlign(bitmapBytes + 32, ubBlockSize_);
+    if (bsCoreNum * 2 <= coreNum_) {
+        const int64_t maxSplit = CeilDiv(t_, batchSize_);
+        const int64_t idlePerBatchCore = coreNum_ / bsCoreNum;
+        const int64_t stagingUb = bitmapStride * (idlePerBatchCore + 1);
+        if (stagingUb + topkUb + statusUb + seqUb < ubSize_) {
+            seqSplitCoreNum = std::min(idlePerBatchCore, maxSplit);
+        }
+    }
+    tilingData_.set_seqSplitCoreNum(seqSplitCoreNum);
+    tilingData_.set_seqSplitBitmapStride(bitmapStride);
+    context_->SetBlockDim(bsCoreNum * seqSplitCoreNum);
     tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;
 }
@@ -305,7 +326,17 @@ ge::graphStatus AvsgMatchTiling::PostTiling()
         OPS_LOG_E(context_->GetNodeName(), "get workspaces nullptr."), return ge::GRAPH_FAILED);
     auto ascendcPlatform = platform_ascendc:: PlatformAscendC(context_->GetPlatformInfo());
     uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    // The kernel reads its staging region through GetUserWorkspace, which
+    // starts at a fixed 16MB boundary; keep the allocation above that.
+    constexpr uint32_t kSysWorkspaceSize = 16ULL * 1024 * 1024;
+    if (sysWorkspaceSize < kSysWorkspaceSize) {
+        sysWorkspaceSize = kSysWorkspaceSize;
+    }
     workspaces[0] = sysWorkspaceSize;
+    if (tilingData_.get_seqSplitCoreNum() > 1) {
+        workspaces[0] += static_cast<size_t>(context_->GetBlockDim()) *
+            static_cast<size_t>(tilingData_.get_seqSplitBitmapStride());
+    }
     OPS_ERR_IF(context_->GetRawTilingData() == nullptr,
         OPS_LOG_E(context_->GetNodeName(), "get tiling data nullptr."), return ge::GRAPH_FAILED);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
