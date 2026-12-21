@@ -812,8 +812,8 @@ private:
         auto wave = cursor.Fork();
         AscendC::Duplicate(bitmapAcc, 0U, wordCount);
         AscendC::PipeBarrier<PIPE_V>();
-        bool hasHits = false;
 
+        uint64_t hitTotal = 0;
         for (int32_t seq = subIdx_; seq < numSeqs; seq += seqCores_) {
             CopyInTopKIndices((globalTOffset + seq) * tiling_->headnum);
             auto tokenIds = selTopKIdxQue_.DeQue<int32_t>();
@@ -831,7 +831,7 @@ private:
                 GatherRecordIndexFromHash(slotIds, tokenIds, statusLocal, chunk.Fork(), count);
                 ExtractTopkIndex(slotIds, slotIds, chunk.Fork(), count);
                 BuildChunkBitmap(bitmapAcc, slotIds, chunk, count);
-                hasHits = true;
+                hitTotal += hitCount;
             }
             selTopKIdxQue_.FreeTensor(tokenIds);
         }
@@ -845,6 +845,7 @@ private:
         AscendC::Duplicate(stage, 0, strideInts);
         AscendC::PipeBarrier<PIPE_V>();
         SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        stage.SetValue(0, static_cast<int32_t>(hitTotal));
         for (int32_t wi = 0; wi < wordCount; ++wi) {
             stage.SetValue(8 + wi, bitmapAcc.GetValue(wi));
         }
@@ -881,7 +882,17 @@ private:
                 // round has not finished writing.
                 AscendC::PipeBarrier<PIPE_V>();
             }
-            if (hasHits) {
+            // Renew only when any member saw a hit: the staged header
+            // counts cover every member, so worker-only hits are included
+            // (unlike a leader-local flag). An all-zero union renews nothing,
+            // so skipping it matches the serial fast path.
+            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+            uint64_t groupHits = 0;
+            for (int32_t c = 0; c < seqCores_; ++c) {
+                groupHits += static_cast<uint64_t>(strip.GetValue(c * strideInts));
+            }
+            SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+            if (groupHits != 0) {
                 RefreshRecord(unionBits, statusLocal, wave, lanes);
             }
         }
@@ -1320,8 +1331,14 @@ private:
             CopyOutState(loopIdx, statusLocal);
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
-        CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
-        CopyOutSelKvActSeq(selKvActSeqLocal);
+        // Only the group leader writes the batch-level outputs: every group
+        // member holds a zero-initialized copy of these buffers, so a worker
+        // writing them can clobber the leader's counts with zeros and drop
+        // copies downstream.
+        if (subIdx_ == 0) {
+            CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
+            CopyOutSelKvActSeq(selKvActSeqLocal);
+        }
     }
 
     __aicore__ inline void CopyOutState(int64_t loopIdx, LocalTensor<int32_t>& writeOutBlockStatLocal){
