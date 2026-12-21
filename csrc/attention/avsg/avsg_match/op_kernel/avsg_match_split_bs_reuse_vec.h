@@ -351,7 +351,7 @@ private:
             AscendC::Trap();
             return;
         }
-        // Queue、计数、selectedMask、保护位图和 bitTable 常驻。Direct 额外保留分区输出到 Phase 6。
+        // Queue、计数、selectedMask、保护位图和 bitTable 常驻。Direct 额外保留连续输出到 Phase 6。
         const int64_t fixed = queries * k * sizeof(int32_t) + selKvActSeqUb_ +
             CeilAlign<int64_t>((gmEnd_ - gmStart_) * sizeof(int32_t), UB_BLOCK_ALIGN_BYTES) +
             queries * k / 8 + slots / 8 + BITMAP_WORD_BITS * sizeof(uint32_t);
@@ -1155,13 +1155,48 @@ private:
         return count;
     }
 
-    __aicore__ inline void SaveUniqueMissSlots(LocalTensor<int16_t>& emptyIdxLocal,
-        LocalTensor<uint32_t>& partitionCounts, LocalTensor<int32_t>& slotIds, int32_t partition, int32_t count)
+    // Direct 按 32 B 对齐追加，返回包含段间空隙的末尾位置（以 int16_t 为单位）。
+    __aicore__ inline int32_t SaveUniqueMissSlots(LocalTensor<int16_t>& emptyIdxLocal,
+        LocalTensor<int32_t>& slotIds, int32_t writeEnd, int32_t count)
     {
-        // 每段从 512 的整数倍开始，保留全局 slot ID，后续只读取该段的有效前缀。
-        AscendC::Cast(emptyIdxLocal[partition * PARTITION_SIZE], slotIds, RoundMode::CAST_NONE, count);
+        constexpr int32_t elementsPerBlock = UB_BLOCK_ALIGN_BYTES / sizeof(int16_t);
+        const int32_t start = CeilAlign(writeEnd, elementsPerBlock);
+        if (count > PARTITION_SIZE || start + count > tiling_->statesize) {
+            ASSERT_MSG(false, "AVSG invalid Direct range: start=%d, count=%d.\n", start, count);
+            AscendC::Trap();
+            return writeEnd;
+        }
+        AscendC::Cast(emptyIdxLocal[start], slotIds, RoundMode::CAST_NONE, count);
         PipeBarrier<PIPE_V>();
-        partitionCounts.SetValue(partition, static_cast<uint32_t>(count));
+        return start + count;
+    }
+
+    // 最后一个分区消费完后，复用排序空间，一次性去除对齐空隙。
+    __aicore__ inline void CompactDirectMissSlots(LocalTensor<int16_t>& emptyIdxLocal,
+        TempBufferCursor cursor, int32_t writeEnd, int32_t uniqueNum)
+    {
+        constexpr int32_t maskBlockBits = UB_BLOCK_ALIGN_BYTES * 8;
+        const int32_t n = CeilAlign(writeEnd, maskBlockBits);
+        if (n > tiling_->statesize) {
+            ASSERT_MSG(false, "AVSG invalid Direct compact length: %d.\n", n);
+            AscendC::Trap();
+            return;
+        }
+        LocalTensor<int32_t> slots = cursor.Alloc<int32_t>(n);
+        WidenMissIndices(slots, emptyIdxLocal, cursor.Fork(), n);
+        LocalTensor<int32_t> compact = cursor.Alloc<int32_t>(n);
+        LocalTensor<uint8_t> keepMask = cursor.Alloc<uint8_t>(n / 8);
+        CompareNe(keepMask, slots, INVALID_SLOT, n);
+        uint64_t count = 0;
+        GatherByBitMask(compact, keepMask, slots, count, n);
+        if (count != static_cast<uint64_t>(uniqueNum)) {
+            ASSERT_MSG(false, "AVSG Direct compact count mismatch: expected=%d, got=%d.\n",
+                       uniqueNum, static_cast<int32_t>(count));
+            AscendC::Trap();
+            return;
+        }
+        AscendC::Cast(emptyIdxLocal, compact, RoundMode::CAST_NONE, uniqueNum);
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline int32_t BuildGlobalSlotInfo(LocalTensor<int32_t>& selTopKIdLocal,
@@ -1169,14 +1204,19 @@ private:
         LocalTensor<int16_t>& emptyIdxLocal, LocalTensor<uint32_t>& bitTable, TempBufferCursor cursor,
         int32_t curFullQSeqLen, int32_t selectedNum, int32_t partitionNum, bool isDirect)
     {
-        LocalTensor<uint32_t> partitionCounts = protectedSlotMask;
-        AscendC::Duplicate(protectedSlotMask, 0U, tiling_->statesize / BITMAP_WORD_BITS);
-        PipeBarrier<PIPE_V>();
         if (isDirect) {
-            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+            if (partitionNum > 1) {
+                // 每个 int32_t 的全 1 位模式对应两个 int16_t 的 -1。
+                AscendC::Duplicate(emptyIdxLocal.ReinterpretCast<int32_t>(), INVALID_SLOT, tiling_->statesize / 2);
+                PipeBarrier<PIPE_V>();
+            }
+        } else {
+            AscendC::Duplicate(protectedSlotMask, 0U, tiling_->statesize / BITMAP_WORD_BITS);
+            PipeBarrier<PIPE_V>();
         }
 
         int32_t uniqueNum = 0;
+        int32_t writeEnd = 0;
         for (int32_t partition = 0; partition < partitionNum && selectedNum > 0; partition++) {
             TempBufferCursor filterCursor = cursor.Fork();
             LocalTensor<int32_t> slotIds = filterCursor.Alloc<int32_t>(curFullQSeqLen * tiling_->topk);
@@ -1189,7 +1229,7 @@ private:
             int32_t uniqueCount = count == 1 ? 1 : SortAndUniqueSlotIds(slotIds, cursor.Fork(), count);
             uniqueNum += uniqueCount;
             if (isDirect) {
-                SaveUniqueMissSlots(emptyIdxLocal, partitionCounts, slotIds, partition, uniqueCount);
+                writeEnd = SaveUniqueMissSlots(emptyIdxLocal, slotIds, writeEnd, uniqueCount);
             } else {
                 TempBufferCursor bitmapCursor = cursor.Fork();
                 bitmapCursor.Alloc<int32_t>(uniqueCount);
@@ -1199,6 +1239,9 @@ private:
         if (selectedNum != 0) {
             ASSERT_MSG(false, "AVSG found %d IDs outside the selected slot partitions.\n", selectedNum);
             AscendC::Trap();
+        }
+        if (isDirect && writeEnd > uniqueNum) {
+            CompactDirectMissSlots(emptyIdxLocal, cursor.Fork(), writeEnd, uniqueNum);
         }
         return uniqueNum;
     }
@@ -1413,25 +1456,20 @@ private:
     }
 
     __aicore__ inline void BuildDirectCopyMapping(LocalTensor<int16_t>& emptyIdxLocal,
-        LocalTensor<uint32_t>& partitionCounts, LocalTensor<int32_t>& localFullBlkTable,
-        LocalTensor<int32_t>& localSelBlkTable, TempBufferCursor cursor, int64_t tOffset, int32_t partitionNum)
+        LocalTensor<int32_t>& localFullBlkTable, LocalTensor<int32_t>& localSelBlkTable,
+        TempBufferCursor cursor, int64_t tOffset, int32_t copyNum)
     {
-        LocalTensor<int32_t> slots = cursor.Alloc<int32_t>(PARTITION_SIZE);
-        LocalTensor<int32_t> tokens = cursor.Alloc<int32_t>(PARTITION_SIZE);
-        int32_t offset = 0;
-        for (int32_t partition = 0; partition < partitionNum; partition++) {
-            int32_t count = static_cast<int32_t>(partitionCounts.GetValue(partition));
-            if (count == 0) {
-                continue;
-            }
-            WidenMissIndices(slots, emptyIdxLocal[partition * PARTITION_SIZE], cursor.Fork(), count);
+        LocalTensor<int32_t> slots = cursor.Alloc<int32_t>(MAPPING_TILE);
+        LocalTensor<int32_t> tokens = cursor.Alloc<int32_t>(MAPPING_TILE);
+        for (int32_t base = 0; base < copyNum; base += MAPPING_TILE) {
+            const int32_t count = copyNum - base < MAPPING_TILE ? copyNum - base : MAPPING_TILE;
+            WidenMissIndices(slots, emptyIdxLocal[base], cursor.Fork(), count);
             // 源、目标地址计算都会原地修改输入，因此保留两份独立的 ID。
             AscendC::Adds(tokens, slots, 0, count);
             PipeBarrier<PIPE_V>();
             // headnum == 1，Mapping 每行恰好 topk 对地址，允许连续写入跨行的有效前缀。
             WriteCopyMappingTile(tokens, slots, localFullBlkTable, localSelBlkTable,
-                cursor.Fork(), tOffset, offset, count);
-            offset += count;
+                cursor.Fork(), tOffset, base, count);
         }
     }
 
@@ -1512,10 +1550,9 @@ private:
             const bool isDirect = curFullKvSeqLen <= poolSize_;
             LocalTensor<uint8_t> selectedMask = cursor.Alloc<uint8_t>(totalNum / 8);
             LocalTensor<uint32_t> protectedSlotMask = cursor.Alloc<uint32_t>(tiling_->statesize / BITMAP_WORD_BITS);
-            LocalTensor<uint32_t> partitionCounts = protectedSlotMask;
             LocalTensor<int16_t> emptyIdxLocal;
             if (isDirect) {
-                // Direct 的分区结果从 Phase 2 保留到 Phase 6，放在可复用的 status 区之前。
+                // Direct 的连续前缀从 Phase 2 保留到 Phase 6，放在可复用的 status 区之前。
                 emptyIdxLocal = cursor.Alloc<int16_t>(tiling_->statesize);
             }
             TempBufferCursor scratchCursor = cursor.Fork();
@@ -1549,7 +1586,7 @@ private:
                 }
 
                 // ============================================================
-                // Phase 2  复用 status 空间，生成分区 miss 列表或命中保护位图
+                // Phase 2  复用 status 空间，生成连续 miss 列表或命中保护位图
                 // ============================================================
                 int32_t slotRange = isDirect ? static_cast<int32_t>(curFullKvSeqLen) : tiling_->statesize;
                 int32_t partitionNum = (slotRange + PARTITION_SIZE - 1) / PARTITION_SIZE;
@@ -1557,11 +1594,12 @@ private:
                     emptyIdxLocal, bitTable, scratchCursor.Fork(), curFullQSeqLen, selectedNum, partitionNum, isDirect);
 
                 // ============================================================
-                // Phase 3  长序列分配未受保护的 slot，Direct 已有固定分段的 slot
+                // Phase 3  长序列分配未受保护的 slot，Direct 已有连续的 slot
                 // ============================================================
                 TempBufferCursor probeCursor = scratchCursor.Fork();
                 probeCursor.Alloc<int32_t>(STATUS_REGION_BYTES / sizeof(int32_t));
-                int32_t hashCount = isDirect ? PARTITION_SIZE : tiling_->statesize;
+                const int32_t copyNum = isDirect ? uniqueNum : totalMismatchNum;
+                const int32_t hashCount = isDirect ? copyNum : tiling_->statesize;
                 LocalTensor<int16_t> hashIdxLocal = probeCursor.Alloc<int16_t>(hashCount);
                 LocalTensor<int16_t> mismatchPosLocal;
                 LocalTensor<uint8_t> mismatchMask = selectedMask;
@@ -1574,26 +1612,17 @@ private:
                 }
 
                 // ============================================================
-                // Phase 4  恢复旧状态表，Direct 按分区复用 hashIdxLocal，长序列一次探测全部 miss
+                // Phase 4  恢复旧状态表，准备整个请求的 bucket
                 // ============================================================
                 CopyInBlockStatus(loopIdx, statusLocal);
-                const int32_t copyNum = isDirect ? uniqueNum : totalMismatchNum;
-                const int32_t loopNum = isDirect ? partitionNum : 1;
-                for (int32_t partition = 0; partition < loopNum; partition++) {
-                    int32_t count = isDirect ? static_cast<int32_t>(partitionCounts.GetValue(partition)) : copyNum;
-                    if (count == 0) {
-                        continue;
-                    }
-                    LocalTensor<int16_t> slots = emptyIdxLocal[partition * PARTITION_SIZE];
-                    PrepareMissUpdates(selTopKIdLocal, mismatchPosLocal, slots, hashIdxLocal, statusLocal,
-                        protectedSlotMask, bitTable, probeCursor.Fork(), count, isDirect);
+                PrepareMissUpdates(selTopKIdLocal, mismatchPosLocal, emptyIdxLocal, hashIdxLocal, statusLocal,
+                    protectedSlotMask, bitTable, probeCursor.Fork(), copyNum, isDirect);
 
-                    // ============================================================
-                    // Phase 5  提交当前段的 TopK、word0 和 word1
-                    // ============================================================
-                    CommitMisses(selTopKIdLocal, statusLocal, mismatchPosLocal, slots, hashIdxLocal,
-                        probeCursor.Fork(), count, isDirect);
-                }
+                // ============================================================
+                // Phase 5  分块提交整个请求的 TopK、word0 和 word1
+                // ============================================================
+                CommitMisses(selTopKIdLocal, statusLocal, mismatchPosLocal, emptyIdxLocal, hashIdxLocal,
+                    probeCursor.Fork(), copyNum, isDirect);
                 reusedNum += totalMismatchNum - copyNum;
 
                 // ============================================================
@@ -1603,9 +1632,8 @@ private:
                 LocalTensor<int32_t> localFullBlkTable, localSelBlkTable;
                 LoadBlockTables(mappingCursor, globalBatchId, localFullBlkTable, localSelBlkTable);
                 if (isDirect) {
-                    BuildDirectCopyMapping(emptyIdxLocal, partitionCounts, localFullBlkTable, localSelBlkTable,
-                        mappingCursor.Fork(), tOffset, partitionNum);
-                    SetWaitFlag<HardEvent::S_V>(HardEvent::S_V); // 下一请求可覆盖 partitionCounts。
+                    BuildDirectCopyMapping(emptyIdxLocal, localFullBlkTable, localSelBlkTable,
+                        mappingCursor.Fork(), tOffset, copyNum);
                 }
                 int32_t remaining = copyNum;
                 for (int64_t seqIdx = 0; seqIdx < curFullQSeqLen; seqIdx++) {
