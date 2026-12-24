@@ -81,6 +81,186 @@ def test_avsg_meta(shape):
         assert new_rope.dtype == new_cache.dtype == torch.bfloat16
 
 
+def test_avsg_resident_meta():
+    with torch.device("meta"):
+        table = torch.empty((2, 4), dtype=torch.int32)
+        status = torch.empty((2, 1024), dtype=torch.int32)
+        indices = torch.empty((8, 1, 128), dtype=torch.int32)
+        seq = torch.empty(2, dtype=torch.int32)
+        args = (table, status, indices, table, seq, seq)
+        kwargs = dict(selection_topk_block_size=1, kv_block_size=128, resident_table=table)
+        outputs = torch.ops._C_ascend.npu_avsg_match(*args, **kwargs)
+        assert [t.shape for t in outputs] == [(2,), (8, 1, 128, 2), (8, 1)]
+        functional = torch.ops._C_ascend.npu_avsg_match_functional(*args, **kwargs)
+        assert [t.shape for t in functional] == [t.shape for t in (*outputs, *args[:3])]
+
+
+@pytest.mark.parametrize("mode", ["eager", "functional", "functionalize"])
+def test_avsg_resident_hot_page_zero(mode):
+    opts = {"dtype": torch.int32, "device": "npu"}
+    hot = torch.tensor([[0]], **opts)
+    status = torch.full((1, 256), -1, **opts)
+    indices = torch.full((1, 1, 64), -1, **opts)
+    indices[0, 0, :3] = torch.tensor([0, 7, 127], **opts)
+    original = indices.clone()
+    source = torch.tensor([[1]], **opts)
+    resident = torch.zeros_like(source)
+    length, end = torch.tensor([128], **opts), torch.tensor([1], **opts)
+    ops = torch.ops._C_ascend
+
+    def match(table, state, topk, pages):
+        op = ops.npu_avsg_match_functional if mode == "functional" else ops.npu_avsg_match
+        return op(table, state, topk, source, length, end, selection_topk_block_size=1, resident_table=pages)
+
+    run = torch.func.functionalize(match) if mode == "functionalize" else match
+    for step, page in enumerate((0, 0, 2)):
+        resident.fill_(page)
+        indices.copy_(original)
+        result = run(hot, status, indices, resident)
+        if mode == "functional":
+            assert torch.equal(indices, original)
+            hot, status, indices = result[3:]
+        reuse, mapping, count = result[:3]
+        assert (reuse.item(), count.item()) == [(0, 3), (3, 0), (0, 0)][step]
+        assert indices[0, 0, :3].tolist() == [page * 128 + i for i in (0, 7, 127)]
+        assert indices[0, 0, 3:].eq(-1).all()
+        if not step:
+            assert mapping[0, 0, :3].tolist() == [[128, 0], [135, 7], [255, 127]]
+
+
+@pytest.mark.parametrize("mode", ["eager", "functional", "functionalize"])
+@pytest.mark.parametrize(
+    "resident_rows,status_shape,topk,error",
+    [
+        (1, (2, 256), 64, "resident_table"),
+        (2, (1, 256), 64, "selection_kv_block_status"),
+        (2, (2, 257), 64, "selection_kv_block_status"),
+        (2, (2, 256), 32, "Invalid Resident Match geometry"),
+    ],
+)
+def test_avsg_resident_rejects_invalid_tables(resident_rows, status_shape, topk, error, mode):
+    table = torch.ones((2, 1), dtype=torch.int32, device="npu")
+    ops = torch.ops._C_ascend
+    match = ops.npu_avsg_match_functional if mode == "functional" else ops.npu_avsg_match
+    if mode == "functionalize":
+        match = torch.func.functionalize(match)
+    with pytest.raises(RuntimeError, match=error):
+        match(
+            table,
+            table.new_full(status_shape, -1),
+            table.new_full((2, 1, topk), -1),
+            table,
+            table.new_tensor([128, 128]),
+            table.new_tensor([1, 2]),
+            selection_topk_block_size=1,
+            resident_table=table[:resident_rows],
+        )
+
+
+@pytest.mark.parametrize("resident_cols", [1, 2])
+def test_avsg_resident_overrides_warm_hot(resident_cols):
+    # Both tokens are Hot. The middle step also has a Resident copy of the first page.
+    opts = {"dtype": torch.int32, "device": "npu"}
+    hot = torch.arange(4, **opts).view(1, 4)
+    source = torch.tensor([[1, 2]], **opts)
+    resident = torch.zeros((1, resident_cols), **opts)
+    status = torch.full((1, 1024), -1, **opts)
+    logical = torch.full((1, 1, 64), -1, **opts)
+    logical[0, 0, :5] = torch.tensor([7, -1, 129, -1, 130], **opts)
+    lengths, ends = hot.new_tensor([130]), hot.new_tensor([1])
+    for page, hits, misses in ((0, 0, 2), (5, 1, 0), (0, 2, 0)):
+        resident[0, 0] = page
+        selected = logical.clone()
+        reuse, _, count = torch.ops._C_ascend.npu_avsg_match(
+            hot, status, selected, source, lengths, ends, selection_topk_block_size=1, resident_table=resident
+        )
+        assert (reuse.item(), count.item()) == (hits, misses)
+        assert selected[0, 0, :2].tolist() == [page * 128 + 7, 129]
+        assert selected[0, 0, 2:].eq(-1).all()
+        if page:
+            # Only the Hot hit renews its lifetime.
+            lifetimes = status[0, ::2] >> 24
+            assert lifetimes[7].item() < lifetimes[129].item()
+
+
+@pytest.mark.parametrize("resident_cols", [3, 5])
+def test_avsg_resident_mtp_replay(resident_cols):
+    block, topk = 128, 64
+    opts = {"dtype": torch.int32, "device": "npu"}
+    # Resident rows may be narrower or wider than the source table.
+    hot = torch.arange(16, **opts).view(4, 4)
+    source = torch.arange(1, 17, **opts).view(4, 4)
+    resident = torch.zeros((4, resident_cols), **opts)
+    resident[0, :3] = torch.tensor([16, 17, 18], **opts)
+    resident[1, 0] = 19
+    status = torch.full((4, 1024), -1, **opts)
+    ends = torch.tensor([4, 8, 12, 16], **opts)
+    lengths = torch.full((4,), 260, **opts)
+    logical = torch.full((16, 1, topk), -1, **opts)
+    logical[:, 0, :7] = torch.tensor([7, -1, 129, 256, 257, 258, 259], **opts)
+    selected = torch.empty_like(logical)
+    full = torch.randint(
+        -110, 110, (17, block, 656), generator=torch.Generator().manual_seed(SEED), dtype=torch.int8
+    ).npu()
+    cache = torch.full((20, block, 656), 125, device="npu", dtype=torch.int8)
+    cache[16:19].copy_(full[1:4])
+    cache[19].copy_(full[5])
+
+    def step():
+        selected.copy_(logical)
+        reuse, mapping, counts = torch.ops._C_ascend.npu_avsg_match(
+            hot, status, selected, source, lengths, ends, selection_topk_block_size=1, resident_table=resident
+        )
+        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
+        return reuse, mapping, counts
+
+    step()
+    graph = torch_npu.npu.NPUGraph()
+    with torch_npu.npu.graph(graph):
+        reuse, mapping, counts = step()
+    status.fill_(-1)
+    graph.replay()
+    assert counts[12:].sum().item() > 0
+
+    # Drop the fourth request without changing the graph or clearing its old copy plan.
+    ends[-1] = 12
+    lengths[-1] = 0
+    status.fill_(-1)
+    cache[12:16].fill_(125)
+    for value in (117, 118):
+        # Reject the three draft positions and reuse them with different payloads.
+        full[11, 1:4].fill_(value)
+        graph.replay()
+        assert reuse[0].item() == reuse[-1].item() == 0
+        assert counts[:4].sum().item() == 0
+        assert torch.all(mapping[12:] == -1).item()
+        assert torch.equal(selected[12:], logical[12:])
+        assert torch.all(cache[12:16] == 125).item()
+        assert torch.all(status[-1] == -1).item()
+        actual, reference = cache.cpu().flatten(0, 1), full.cpu().flatten(0, 1)
+        for row, output in enumerate(selected.cpu()[:12, 0]):
+            b, q = divmod(row, 4)
+            tokens = [7, 129, 256, 257, 258, 259][: 3 + q]
+            for token, dst in zip(tokens, output.tolist()):
+                page, offset = divmod(token, block)
+                if resident[b, page].item() > 0:
+                    assert dst == resident[b, page].item() * block + offset
+                else:
+                    assert dst // block in hot[b].tolist()
+                assert torch.equal(actual[dst], reference[source[b, page].item() * block + offset])
+            assert output[len(tokens) :].eq(-1).all()
+
+    # No live queries, even for the three requests with nonzero KV lengths.
+    ends.zero_()
+    previous_status, previous_cache = status.clone(), cache.clone()
+    graph.replay()
+    assert torch.all(reuse == 0).item()
+    assert torch.all(mapping == -1).item()
+    assert torch.equal(selected, logical)
+    assert torch.equal(status, previous_status)
+    assert torch.equal(cache, previous_cache)
+
+
 @pytest.mark.parametrize(
     "dtype,block_size,max_seq_len,mode,offload",
     [
@@ -220,6 +400,62 @@ def test_avsg_mtp_rejected_token(rope_dim):
         for selected, full in ((cache, full_cache), (rope, full_rope)):
             expected = full.cpu()[blocks, tokens % BLOCK_SIZE]
             torch.testing.assert_close(selected.cpu().flatten(0, 1)[slots], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize(
+    "tokens,expected_counts",
+    [([0, 128], [0, 1]), ([128, 0], [1, 0]), ([0, 129, 129, 0], [0, 1, 0, 0]), ([129, 0, 129, 0], [1, 0, 0, 0])],
+)
+def test_avsg_full_hot_reuse(resident, tokens, expected_counts):
+    # Only slots 0 and 1 are cold. Token 0 must survive the step, even when
+    # the miss comes first. Token 129 aliases 1 and must be copied only once.
+    hot = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    table = torch.arange(3, dtype=torch.int32, device="npu").view(1, 3)
+    status = hot.new_full((1, 256), -1)
+    full = torch.randint(
+        -128, 128, (3, 128, 656), dtype=torch.int8, generator=torch.Generator().manual_seed(SEED)
+    ).npu()
+    cache = torch.zeros_like(full[:2])
+    cache[1].copy_(full[2])
+    resident_table = hot.new_tensor([[0, 0, 1]]) if resident else None
+
+    def step(indices, length):
+        ends = hot.new_tensor([indices.size(0)])
+        reuse, mapping, counts = torch.ops._C_ascend.npu_avsg_match(
+            hot,
+            status,
+            indices,
+            table,
+            hot.new_tensor([length]),
+            ends,
+            selection_topk_block_size=1,
+            resident_table=resident_table,
+        )
+        torch.ops._C_ascend.npu_avsg_copy(cache[:, :, :0], cache, full[:, :, :0], full, ends, mapping, counts)
+        return reuse, counts
+
+    warm = torch.arange(128, dtype=torch.int32, device="npu").view(1, 1, 128)
+    step(warm.clone(), 128)
+    warm[0, 0, :2] = -1
+    for length in range(129, 137):
+        step(warm.clone(), length)
+
+    indices = hot.new_full((len(tokens), 1, 64), -1)
+    indices[:, 0, 0] = hot.new_tensor(tokens)
+    if resident:
+        # Token 257 aliases the eviction candidate modulo 128 but lives on a Resident page.
+        indices[:, 0, 1] = 257
+    reuse, counts = step(indices, 257 + len(tokens))
+    assert reuse.item() == len(tokens) - 1
+    assert counts.flatten().tolist() == expected_counts
+    rows = indices[:, 0, 0].cpu().long()
+    assert rows.tolist() == [int(token != 0) for token in tokens]
+    assert torch.equal(cache.cpu().flatten(0, 1)[rows], full.cpu().flatten(0, 1)[tokens])
+    if resident:
+        assert indices[:, 0, 1].tolist() == [129] * len(tokens)
+    width = 2 if resident else 1
+    assert indices[:, 0, width:].eq(-1).all().item()
 
 
 @pytest.mark.parametrize(
