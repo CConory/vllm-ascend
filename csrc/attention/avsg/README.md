@@ -23,8 +23,9 @@ No separate `custom_ops` Python package is required.
 
 ## PyTorch interface
 
-The following example assumes the tables, indices, sequence lengths and caches are
-already on the NPU. It selects individual tokens with 128-token KV blocks.
+The following example selects individual tokens with 128-token KV blocks on the NPU.
+It assumes that request 0's logical page 1 is already in physical page 5 of the
+selection cache. Reserve that page outside the Hot pages used for refills.
 
 ```python
 import torch
@@ -35,6 +36,8 @@ if not enable_custom_op():
     raise RuntimeError("The Ascend extension is unavailable")
 
 ops = torch.ops._C_ascend
+resident_table = torch.zeros_like(full_kv_block_table)
+resident_table[0, 1] = 5
 selection_kv_actual_seq, mapping, count = ops.npu_avsg_match(
     selection_kv_block_table,
     selection_kv_block_status,
@@ -44,6 +47,7 @@ selection_kv_actual_seq, mapping, count = ops.npu_avsg_match(
     full_q_actual_seq,
     selection_topk_block_size=1,
     kv_block_size=128,
+    resident_table=resident_table,
 )
 ops.npu_avsg_copy(
     selection_k_rope,
@@ -64,14 +68,28 @@ All tensor inputs and outputs are `int32`. The first three inputs are mutable.
 | --- | --- |
 | `selection_kv_block_table` | `[B, S]` selection block IDs for each request |
 | `selection_kv_block_status` | `[B, 2 * capacity]` persistent state, where `capacity = S * kv_block_size` is a power of two |
-| `selection_topk_indices` | `[T, 1, K]` or `[B, Q, 1, K]` logical indices rewritten as selection slots. Padding stays `-1` |
+| `selection_topk_indices` | `[T, 1, K]` or `[B, Q, 1, K]` logical indices rewritten as selection slots by default, or physical KV row indices in Resident mode |
 | `full_kv_block_table` | `[B, F]` full-cache block IDs |
 | `full_kv_actual_seq` | `[B]` per-request KV lengths |
 | `full_q_actual_seq` | `[B]` cumulative query lengths, for example `[1, 3]` for two requests with one and two queries |
+| `resident_table` | Optional keyword, default `None`. Contiguous `int32` tensor of shape `[B, R]` in request order. Each positive entry is a physical page ID. Zero means the page is absent. |
 
 Keyword-only arguments default to `selection_topk_block_size=64` and `kv_block_size=128`.
 The KV block size must be a power of two and a multiple of the selection block size.
 For `K > 32`, set `selection_topk_block_size=1`. The maximum K is 2048.
+
+Omit `resident_table` or pass `None` for Hot-only matching. Passing a table, even an
+all-zero table, enables Resident mode. Its width `R > 0` may differ from `F`.
+Match looks up missing pages in Hot and plans copies only for Hot misses.
+Use contiguous page tables and a common cache layout with `kv_block_size` rows
+between consecutive physical pages. In the example, token 130 maps to row
+`5 * 128 + 2 = 642`. Hot page 0 remains valid.
+
+Resident mode requires `selection_topk_block_size=1`, a capacity of at most 8192
+slots and a positive `K` divisible by 64 that divides the capacity. Within each
+active query, Match preserves the order of valid indices and pads with `-1`.
+Pass the same cumulative query lengths to Match and Copy. With `[4, 8, 12, 12]`
+in a 16-row graph, only the first 12 rows have valid results.
 
 Match returns the per-request reuse counts, the copy mapping and the number of valid
 mapping entries per query and head. For indices shaped `[..., K]`, the mapping has

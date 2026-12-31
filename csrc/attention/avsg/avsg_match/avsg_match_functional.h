@@ -16,7 +16,8 @@ namespace vllm_ascend::avsg {
 
 inline MatchOutputs functionalize_match(c10::DispatchKeySet, const at::Tensor& table,
     const at::Tensor& status, const at::Tensor& indices, const at::Tensor& full_table,
-    const at::Tensor& kv_seq, const at::Tensor& q_seq, int64_t selection_topk_block_size, int64_t kv_block_size)
+    const at::Tensor& kv_seq, const at::Tensor& q_seq, int64_t selection_topk_block_size, int64_t kv_block_size,
+    const std::optional<at::Tensor>& resident_table)
 {
     using namespace at::functionalization::impl;
     TORCH_CHECK(isFunctionalTensor(table) && isFunctionalTensor(status) && isFunctionalTensor(indices),
@@ -28,7 +29,8 @@ inline MatchOutputs functionalize_match(c10::DispatchKeySet, const at::Tensor& t
     {
         at::AutoDispatchSkipFunctionalize guard;
         outputs = op.call(unwrap(table), unwrap(status), unwrap(indices), unwrap(full_table),
-            unwrap(kv_seq), unwrap(q_seq), selection_topk_block_size, kv_block_size);
+            unwrap(kv_seq), unwrap(q_seq), selection_topk_block_size, kv_block_size,
+            resident_table ? std::make_optional(unwrap(*resident_table)) : std::nullopt);
     }
     auto& [seq, mapping, count, next_table, next_status, next_indices] = outputs;
     commit(table, next_table);

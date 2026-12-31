@@ -55,6 +55,7 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     const aclTensor* fullQActualSeq,
     int64_t selectionTopkBlockSize,
     int64_t kvBlockSize,
+    const aclTensor* residentTable,
     aclTensor* outSelectionKvActualSeq,
     aclTensor* outStageTwoCopyMapping,
     aclTensor* outStageTwoCopyCount,
@@ -82,7 +83,7 @@ aclnnStatus aclnnAvsgMatchGetWorkspaceSize(
     auto results = l0op::AvsgMatch(
         selectionKvBlockTable, selectionKvBlockStatus,
         selectionTopkIndices, fullKvBlockTable, fullKvActualSeq, fullQActualSeq,
-        selectionTopkBlockSize, kvBlockSize, executorInst);
+        selectionTopkBlockSize, kvBlockSize, residentTable, executorInst);
     CHECK_RET(results.outSelectionKvActualSeq != nullptr && results.stageTwoCopyMapping != nullptr &&
         results.stageTwoCopyCount != nullptr, ACLNN_ERR_INNER_NULLPTR);
 

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Profile AVSG Match and Copy on a single Ascend NPU with a persistent selection cache."""
+"""Profile AVSG Match and Copy on a single Ascend NPU with a persistent selection cache.
+
+Use --resident-tokens 0 128 256 1024 4096 8192 16384 to sweep resident tail sizes.
+The zero point uses the original operator signature. Positive sizes require the Resident binding.
+"""
 
 import argparse
 import csv
@@ -9,6 +13,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from datetime import date
+from functools import partial
 from html import escape
 from math import sqrt
 from pathlib import Path
@@ -28,6 +33,7 @@ TOPK = 2048
 STATE_SIZE = 8192
 KV_LEN = 16384
 BLOCK_SIZE = 128
+HOT_BLOCKS = BATCH_SIZE * STATE_SIZE // BLOCK_SIZE
 KV_DIM = 512
 ROPE_DIM = 64
 SEED = 42
@@ -64,36 +70,56 @@ def make_indices(steps: int, reuse_rate: float, cross_seq_ratio: float | None) -
                 rng.shuffle(row)
             step[1:] = step[0]
             previous = current
-    return torch.from_numpy(indices).npu()
+    return torch.from_numpy(indices)
 
 
-def make_caches(device: str):
+def make_caches(device: str, resident_sources: torch.Tensor | None = None):
     # All requests read the same full pages and own separate selection pages.
     full = torch.empty(KV_LEN // BLOCK_SIZE, BLOCK_SIZE, KV_DIM).uniform_(-5, 10).to(device="npu", dtype=torch.bfloat16)
     full_rope = full[..., :ROPE_DIM].contiguous()
+    # Resident pages follow all Hot pages. Populate both buffers before profiling or offloading the source.
+    shape = (HOT_BLOCKS + (resident_sources.numel() if resident_sources is not None else 0), BLOCK_SIZE)
+    cache = full.new_zeros((*shape, KV_DIM))
+    rope = full_rope.new_zeros((*shape, ROPE_DIM))
+    if resident_sources is not None:
+        pages = resident_sources.long().npu()
+        cache[HOT_BLOCKS:].copy_(full.index_select(0, pages))
+        rope[HOT_BLOCKS:].copy_(full_rope.index_select(0, pages))
     if device == "cpu":
         swapped = torch_npu.empty_with_swapped_memory(full.shape, dtype=full.dtype, device=full.device)
         swapped.copy_(full)
         full = swapped
-    shape = (BATCH_SIZE * STATE_SIZE // BLOCK_SIZE, BLOCK_SIZE)
-    cache = full.new_zeros((*shape, KV_DIM))
-    rope = full_rope.new_zeros((*shape, ROPE_DIM))
     return rope, cache, full_rope, full
 
 
-def profile_avsg(args, output: Path) -> float:
+def profile_avsg(args, output: Path, resident_tokens: int) -> tuple[float, float, float]:
     """Keep cache state across warmup and measurement, collecting only measured iterations."""
     ops = torch.ops._C_ascend
-    indices = make_indices(args.warmup + args.loop_times, args.reuse_rate, args.cross_seq_ratio).unbind()
-    table = torch.arange(BATCH_SIZE * STATE_SIZE // BLOCK_SIZE, dtype=torch.int32, device="npu").view(BATCH_SIZE, -1)
+    logical = make_indices(args.warmup + args.loop_times, args.reuse_rate, args.cross_seq_ratio)
+    indices = logical.npu().unbind()
+    table = torch.arange(HOT_BLOCKS, dtype=torch.int32, device="npu").view(BATCH_SIZE, -1)
     status = torch.full((BATCH_SIZE, 2 * STATE_SIZE), -1, dtype=torch.int32, device="npu")
-    full_table = torch.randperm(KV_LEN // BLOCK_SIZE, dtype=torch.int32).repeat(BATCH_SIZE, 1).npu()
+    full_table = torch.randperm(KV_LEN // BLOCK_SIZE, dtype=torch.int32).repeat(BATCH_SIZE, 1)
+    match = ops.npu_avsg_match
+    resident_sources = None
+    direct = None
+    if resident_tokens:
+        # Keep the logical table width fixed. Page 0 denotes absence only in the Resident table.
+        blocks = resident_tokens // BLOCK_SIZE
+        resident = torch.zeros_like(full_table)
+        pages = torch.arange(BATCH_SIZE * blocks, dtype=torch.int32).view(BATCH_SIZE, blocks)
+        resident[:, -blocks:] = HOT_BLOCKS + pages
+        resident_sources = full_table[:, -blocks:].flatten()
+        match = partial(match, resident_table=resident.npu())
+        # Match counts only Hot hits and overwrites its input. Count direct hits on the original IDs.
+        direct = (logical[args.warmup :] >= KV_LEN - resident_tokens).flatten(2).sum(-1)
+    full_table = full_table.npu()
     kv_seq = torch.full((BATCH_SIZE,), KV_LEN, dtype=torch.int32, device="npu")
     q_seq = torch.arange(1, BATCH_SIZE + 1, dtype=torch.int32, device="npu") * SEQ_LEN
-    caches = None if args.match_only else make_caches(args.device)
+    caches = None if args.match_only else make_caches(args.device, resident_sources)
 
     def run_step(ids):
-        hits, mapping, count = ops.npu_avsg_match(
+        hits, mapping, count = match(
             table, status, ids, full_table, kv_seq, q_seq, selection_topk_block_size=1, kv_block_size=BLOCK_SIZE
         )
         if caches is not None:
@@ -122,9 +148,14 @@ def profile_avsg(args, output: Path) -> float:
         prof.step()
 
     hits, counts = (torch.stack(values).cpu() for values in zip(*results))
-    if not torch.all(hits + counts.flatten(2).sum(-1) == SEQ_LEN * TOPK):
-        raise RuntimeError("AVSG hit and copy counts do not cover the requested tokens")
-    return float(hits.sum()) / (args.loop_times * BATCH_SIZE * SEQ_LEN * TOPK)
+    covered = hits + counts.flatten(2).sum(-1)
+    if direct is not None:
+        covered = covered + direct
+    if not torch.all(covered == SEQ_LEN * TOPK):
+        raise RuntimeError("Resident hits, Hot hits and copies must cover every requested token")
+    total = args.loop_times * BATCH_SIZE * SEQ_LEN * TOPK
+    direct_rate = float(direct.sum()) / total if direct is not None else 0.0
+    return float(hits.sum()) / total, direct_rate, float(counts.sum()) / total
 
 
 def export_profile(output: Path) -> Path:
@@ -195,13 +226,16 @@ def write_chart(path: Path, config: dict, rows: dict[str, list[float]]) -> None:
         f"{config['npu']}   ·   {config['kv_device'].upper()} KV   ·   BS {BATCH_SIZE}   ·   Seq {SEQ_LEN}"
         f"   ·   TopK {TOPK}   ·   State {STATE_SIZE}   ·   {sampling}   ·   {config['iterations']} steps per run"
     )
+    if config.get("resident_tokens"):
+        subtitle += f"   ·   Resident {config['resident_tokens']} tokens/request"
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="400" font-family="Arial, sans-serif"'
         f' fill="#193049"><rect width="100%" height="100%" fill="#f3f6fa"/>',
         '<text x="32" y="42" font-size="24" font-weight="bold">AVSG performance by commit</text>',
         f'<text x="32" y="70" font-size="15" fill="#47617a">{escape(subtitle)}</text>',
     ]
-    metrics = [("Match mean (µs)", "#2464b4"), ("Copy mean (µs)", "#087f7a"), ("Actual reuse (%)", "#8055b9")]
+    reuse_label = "Hot hits / TopK (%)" if config.get("resident_tokens") else "Actual reuse (%)"
+    metrics = [("Match mean (µs)", "#2464b4"), ("Copy mean (µs)", "#087f7a"), (reuse_label, "#8055b9")]
     for i, (label, color) in enumerate(metrics):
         limit = 100 if i == 2 else max(values[i] for values in rows.values())
         step = (panel - 56) / len(rows)
@@ -281,6 +315,8 @@ def write_markdown(path: Path, config: dict, environment: dict, counts: dict[str
         sampling = f"每步保留 {int(shape['topk'] * rate):,} 个 TopK 索引，其余随机采样。"
     storage = {"npu": "NPU", "cpu": "主机"}.get(config["kv_device"])
     cache = f"BF16 全量 KV 缓存驻留在 {storage} 上" if storage else "仅测试 Match，未执行 Copy"
+    if tokens := config.get("resident_tokens"):
+        cache += f"。每请求尾部驻留 {tokens:,} 个 token，实际复用率只计 Hot 命中，不含 Resident 直接命中"
     table = "\n".join(results)
     report = f"""# AVSG Match 与 Copy 性能对比
 
@@ -343,6 +379,30 @@ def write_comparison(output: Path, config: dict, environment: dict) -> None:
     write_chart(output / "comparison.svg", config, rows)
 
 
+def write_sweep(output: Path, summaries: list[dict]) -> None:
+    """Compare only the points from this invocation, in the order requested."""
+    path = output / "resident_sweep.csv"
+    rows = []
+    for run in summaries:
+        stats = run["duration"]
+        rows.append(
+            {
+                "commit_id": run["commit_id"],
+                "resident_tokens": run["config"].get("resident_tokens", 0),
+                "resident_hit_pct": 100 * run["resident_hit_rate"],
+                "hot_hit_pct": 100 * run["actual_reuse_rate"],
+                "copy_needed_pct": 100 * run["copy_rate"],
+                "match_mean_us": stats["AvsgMatch"]["mean_us"],
+                "copy_mean_us": stats.get("AvsgCopy", {}).get("mean_us"),
+            }
+        )
+    with path.open("w", encoding="utf-8", newline="") as report:
+        writer = csv.DictWriter(report, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Resident sweep: {path}")
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -351,6 +411,15 @@ def main():
     parser.add_argument("--match-only", action="store_true", help="Skip AvsgCopy")
     parser.add_argument("--device", choices=("npu", "cpu"), default="npu", help="Full KV storage location")
     parser.add_argument("--device-id", type=int, default=0, help="Logical NPU index")
+    parser.add_argument(
+        "--resident-tokens",
+        type=int,
+        nargs="+",
+        default=[0],
+        metavar="N",
+        help=f"Resident tail tokens per request (0..{KV_LEN}, step {BLOCK_SIZE}). "
+        "Zero omits resident_table. Pass multiple sizes to sweep the same inputs.",
+    )
     parser.add_argument("--commit-id", help="Commit used to build the operators (defaults to the checkout HEAD)")
     sampling = parser.add_mutually_exclusive_group()
     sampling.add_argument(
@@ -361,6 +430,8 @@ def main():
     )
     parser.add_argument("--profiling-dir", type=Path, default=Path("benchmarks/results/avsg"))
     args = parser.parse_args()
+    if any(not 0 <= n <= KV_LEN or n % BLOCK_SIZE for n in args.resident_tokens):
+        parser.error(f"--resident-tokens must be multiples of {BLOCK_SIZE} in [0, {KV_LEN}]")
     if args.warmup < 0 or args.loop_times < 1:
         parser.error("--warmup must be non-negative and --loop-times must be positive")
     if not 0 <= args.reuse_rate <= 1:
@@ -375,6 +446,16 @@ def main():
     torch.npu.set_device(args.device_id)
     if not enable_custom_op():
         raise RuntimeError("Build and install the vLLM Ascend extension with AVSG operators first")
+    summaries = []
+    for tokens in args.resident_tokens:
+        output, summary = run_benchmark(args, commit_id, tokens)
+        summaries.append(summary)
+    if len(summaries) > 1:
+        write_sweep(output, summaries)
+
+
+def run_benchmark(args, commit_id: str, resident_tokens: int) -> tuple[Path, dict]:
+    # Reset the full page permutation and KV data along with the persistent Hot state.
     torch.manual_seed(SEED)
     args.profiling_dir.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="avsg_", dir=args.profiling_dir)).resolve()
@@ -391,8 +472,10 @@ def main():
         "reuse_rate": args.reuse_rate if args.cross_seq_ratio is None else None,
         "cross_seq_ratio": args.cross_seq_ratio,
     }
+    if resident_tokens:
+        config["resident_tokens"] = resident_tokens
     print(f"Operator commit {commit_id}  {json.dumps(config)}", flush=True)
-    actual_reuse_rate = profile_avsg(args, output)
+    actual_reuse_rate, resident_hit_rate, copy_rate = profile_avsg(args, output, resident_tokens)
     report = export_profile(output)
     durations, device = read_durations(report, args.loop_times, args.match_only)
     info_path = report.parents[2] / "profiler_info.json"
@@ -410,12 +493,15 @@ def main():
         "config": config,
         "environment": environment,
         "actual_reuse_rate": actual_reuse_rate,
+        "resident_hit_rate": resident_hit_rate,
+        "copy_rate": copy_rate,
         "duration": durations,
     }
     result = json.dumps(summary, indent=2)
     (output / "summary.json").write_text(result + "\n", encoding="utf-8")
     write_comparison(output, config, environment)
     print(result)
+    return output, summary
 
 
 if __name__ == "__main__":
